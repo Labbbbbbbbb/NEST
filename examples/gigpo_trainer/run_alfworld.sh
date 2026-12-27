@@ -154,6 +154,7 @@ python3 -m verl.trainer.main_ppo \
     'trainer.logger=[console,wandb,tensorboard]' \
     trainer.project_name=nest \
     trainer.experiment_name="$RUN_NAME" \
+    trainer.default_local_dir="/lustre/home/zdhs0200/NEST/GiGPO/checkpoints/nest/$RUN_NAME" \
     trainer.n_gpus_per_node="$N_GPUS" \
     trainer.nnodes=1 \
     trainer.save_freq=25 \
