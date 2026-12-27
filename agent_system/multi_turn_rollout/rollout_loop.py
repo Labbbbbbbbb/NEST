@@ -23,6 +23,7 @@ from transformers import PreTrainedTokenizer
 import uuid
 from agent_system.multi_turn_rollout.utils import process_image, to_list_of_dict, torch_to_numpy, filter_group_data
 from agent_system.environments import EnvironmentManagerBase
+from tapo.conversation import TAPO_ALFWORLD_SYSTEM, conversation_token_ids, tapo_conversation_enabled
 from typing import List, Dict
 from verl.protocol import pad_dataproto_to_divisor, unpad_dataproto
 
@@ -86,19 +87,35 @@ class TrajectoryCollector:
         else:
             print(f"Warning: No text observation found!")
 
-        
-        chat = np.array([{
-            "content": obs_content,
-            "role": "user",
-        }])
+        if tapo_conversation_enabled(self.config):
+            history = list(self._tapo_chats[item])
+            chat_messages = history + [{"role": "user", "content": obs_content}]
+            chat = np.array(chat_messages, dtype=object)
+        else:
+            chat_messages = [{
+                "content": obs_content,
+                "role": "user",
+            }]
+            chat = np.array(chat_messages)
         
         # Apply chat template
         prompt_with_chat_template = self.tokenizer.apply_chat_template(
-            chat,
+            chat_messages,
             add_generation_prompt=True,
             tokenize=False,
             **apply_chat_template_kwargs
         )
+        if tapo_conversation_enabled(self.config):
+            prompt_ids = self.tokenizer.encode(prompt_with_chat_template, add_special_tokens=False)
+            if len(prompt_ids) > self.config.data.max_prompt_length:
+                # Keep the batched generation running, but drop this trajectory later.
+                self._tapo_overlong[item] = True
+                prompt_with_chat_template = self.tokenizer.apply_chat_template(
+                    [{"role": "user", "content": "Continue."}],
+                    add_generation_prompt=True,
+                    tokenize=False,
+                    **apply_chat_template_kwargs
+                )
         
         # Initialize return dict
         row_dict = {}
@@ -186,6 +203,10 @@ class TrajectoryCollector:
 
         if self.config.data.get('return_raw_chat', False):
             row_dict['raw_prompt'] = chat.tolist()
+
+        if tapo_conversation_enabled(self.config):
+            row_dict['tapo_overlong'] = bool(self._tapo_overlong[item])
+            row_dict['tapo_messages'] = list(self._tapo_chats[item])
         
         return row_dict
 
@@ -269,6 +290,8 @@ class TrajectoryCollector:
                     if self.config.algorithm.adv_estimator == 'tapo':
                         # Preserve the individual outcome, not the batch success rate.
                         data['tapo_success'] = float(success['success_rate'][bs])
+                        if 'tapo_messages' not in data and tapo_conversation_enabled(self.config):
+                            data['tapo_messages'] = []
                     # episode_rewards
                     data['episode_rewards'] = episode_rewards[bs]
                     # episode_lengths
@@ -333,6 +356,10 @@ class TrajectoryCollector:
         episode_lengths = np.zeros(batch_size, dtype=np.float32)
         episode_rewards = np.zeros(batch_size, dtype=np.float32)
         tool_callings = np.zeros(batch_size, dtype=np.float32)
+        conversation_mode = tapo_conversation_enabled(self.config)
+        if conversation_mode:
+            self._tapo_chats = [[{"role": "system", "content": TAPO_ALFWORLD_SYSTEM}] for _ in range(batch_size)]
+            self._tapo_overlong = np.zeros(batch_size, dtype=bool)
         # Trajectory collection loop
         for _step in range(self.config.env.max_steps):
             active_masks = np.logical_not(is_done)
@@ -366,6 +393,21 @@ class TrajectoryCollector:
             batch = batch.union(batch_output)
             
             text_actions = self.tokenizer.batch_decode(batch.batch['responses'], skip_special_tokens=True)
+
+            if conversation_mode:
+                max_length = int(self.config.data.get("tapo_max_length", 4096))
+                for i in range(batch_size):
+                    if not active_masks[i] or self._tapo_overlong[i]:
+                        continue
+                    user_text = obs['text'][i]
+                    self._tapo_chats[i].append({"role": "user", "content": user_text})
+                    self._tapo_chats[i].append({"role": "assistant", "content": text_actions[i]})
+                    if len(conversation_token_ids(self.tokenizer, self._tapo_chats[i])) > max_length:
+                        self._tapo_overlong[i] = True
+                batch.non_tensor_batch['tapo_messages'] = np.array(
+                    [list(messages) for messages in self._tapo_chats], dtype=object
+                )
+                batch.non_tensor_batch['tapo_overlong'] = np.array(self._tapo_overlong, dtype=object)
             
             next_obs, rewards, dones, infos = envs.step(text_actions)
 
@@ -401,6 +443,8 @@ class TrajectoryCollector:
 
             # Update done states
             is_done = np.logical_or(is_done, dones)
+            if conversation_mode:
+                is_done = np.logical_or(is_done, self._tapo_overlong)
                 
             # Update observations for next step
             obs = next_obs

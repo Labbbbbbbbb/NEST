@@ -1,1 +1,1 @@
-"""TAPO adaptation for NEST's online multi-turn training."""
+"""TAPO training on complete multi-turn conversations."""

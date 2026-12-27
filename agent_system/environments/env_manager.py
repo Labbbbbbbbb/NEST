@@ -182,7 +182,8 @@ class AlfWorldEnvironmentManager(EnvironmentManagerBase):
         This function builds the text observation for the agent.
         """
         postprocess_text_obs = []
-        if not init and self.config.env.history_length > 0:
+        tapo_conversation = bool(self.config.env.get("tapo_conversation", False))
+        if not tapo_conversation and not init and self.config.env.history_length > 0:
             memory_contexts, valid_lens = self.memory.fetch(
                     self.config.env.history_length,
                     obs_key="text_obs",
@@ -192,7 +193,14 @@ class AlfWorldEnvironmentManager(EnvironmentManagerBase):
             # exclude 'help' in admissible_actions[i]
             reformatted_admissible_actions = "\n ".join(f"'{s}'" for s in admissible_actions[i] if s != 'help')
 
-            if init or self.config.env.history_length <= 0:
+            if tapo_conversation:
+                obs = ALFWORLD_TEMPLATE_TAPO_CONV.format(
+                    task_description=self.tasks[i],
+                    current_step=1 if init else len(self.memory[i]) + 1,
+                    current_observation=text_obs[i],
+                    admissible_actions=reformatted_admissible_actions
+                )
+            elif init or self.config.env.history_length <= 0:
                 obs = ALFWORLD_TEMPLATE_NO_HIS.format(
                     current_observation=text_obs[i],
                     admissible_actions=reformatted_admissible_actions

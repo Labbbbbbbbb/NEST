@@ -29,7 +29,18 @@ from torch.distributed.fsdp import FullyShardedDataParallel as FSDP
 
 import verl.utils.torch_functional as verl_F
 from verl import DataProto
-from tapo.core_tapo import compute_tapo_loss, sample_mean
+from tapo.core_tapo import (
+    allgather_traj_valid_counts,
+    append_micro_batch_rows,
+    compute_tapo_token_terms,
+    connected_zero,
+    distributed_sum,
+    dp_world_size,
+    ratio_quantile_metrics,
+    row_means,
+    trajectory_loss_weights,
+    weighted_row_loss,
+)
 from verl.trainer.ppo.core_algos import agg_loss, compute_policy_loss, compute_policy_loss_gspo, kl_penalty
 from verl.utils.debug import GPUMemoryLogger
 from verl.utils.device import get_device_name, get_torch_device, is_cuda_available, is_npu_available
@@ -328,27 +339,210 @@ class DataParallelPPOActor(BasePPOActor):
         tapo_mode = self.config.policy_loss.get("loss_mode", "vanilla") == "tapo"
         if tapo_mode:
             select_keys.append("tapo_advantage")
+            select_keys.append("tapo_success")
             if self.config.entropy_coeff != 0:
                 raise ValueError("TAPO uses entropy filtering; set entropy_coeff=0")
+            if "traj_uid" not in data.non_tensor_batch:
+                raise ValueError("TAPO requires traj_uid for trajectory-level loss aggregation")
+            if self.config.use_dynamic_bsz:
+                raise ValueError("TAPO trajectory aggregation requires use_dynamic_bsz=False")
         if self.config.use_kl_loss or tapo_mode:
             select_keys.append("ref_log_prob")
-        batch = data.select(batch_keys=select_keys).batch
         has_multi_modal_inputs = "multi_modal_inputs" in data.non_tensor_batch.keys()
 
         # Split to make minibatch iterator for updating the actor
         # See PPO paper for details. https://arxiv.org/abs/1707.06347
-        if has_multi_modal_inputs:
+        if tapo_mode:
+            non_tensor_select_keys = ["traj_uid"]
+            if has_multi_modal_inputs:
+                non_tensor_select_keys.append("multi_modal_inputs")
+            tapo_data = data.select(select_keys, non_tensor_select_keys)
+            # 与 TensorDict.split 一样按固定长度切分；多轮展开后的行数不必整除 mini-batch。
+            dataloader = [
+                tapo_data[start:start + self.config.ppo_mini_batch_size]
+                for start in range(0, len(tapo_data), self.config.ppo_mini_batch_size)
+            ]
+        elif has_multi_modal_inputs:
             num_mini_batches = data.batch.batch_size[0] // self.config.ppo_mini_batch_size
             non_tensor_select_keys = ["multi_modal_inputs"]
             dataloader = data.select(select_keys, non_tensor_select_keys).chunk(num_mini_batches)
         else:
+            batch = data.select(batch_keys=select_keys).batch
             dataloader = batch.split(self.config.ppo_mini_batch_size)
+
+        def _to_device_batch(micro_batch):
+            if isinstance(micro_batch, DataProto):
+                return {**micro_batch.batch.to(get_torch_device().current_device()), **micro_batch.non_tensor_batch}
+            return micro_batch.to(get_torch_device().current_device())
+
+        def _response_mask(batch_dict):
+            response_length = batch_dict["responses"].size(1)
+            if multi_turn:
+                return batch_dict["loss_mask"][:, -response_length:]
+            return batch_dict["attention_mask"][:, -response_length:]
+
+        def _log_grad_norm(grad_norm):
+            value = grad_norm.detach().item() if torch.is_tensor(grad_norm) else float(grad_norm)
+            append_to_dict(metrics, {
+                "actor/grad_norm": value,
+                "actor/grad_norm_pre_clip": value,
+            })
 
         metrics = {}
         for epoch in range(self.config.ppo_epochs):
             for batch_idx, data in enumerate(dataloader):
-                # split batch into micro_batches
                 mini_batch = data
+                if tapo_mode:
+                    micro_bsz = self.config.ppo_micro_batch_size_per_gpu
+                    micro_batches = [
+                        mini_batch[start:start + micro_bsz]
+                        for start in range(0, len(mini_batch), micro_bsz)
+                    ]
+                    tapo_config = self.config.policy_loss
+                    epsilon = tapo_config.get("tapo_epsilon", 0.2)
+                    entropy_threshold = tapo_config.get("tapo_entropy_threshold", 0.01)
+                    tapo_coef = tapo_config.get("tapo_loss_coef", 0.8)
+                    ce_coef = tapo_config.get("tapo_ce_coef", 0.2)
+                    kl_coef = self.config.kl_loss_coef if self.config.use_kl_loss else 0.0
+
+                    # 先扫一遍 mini-batch，得到 TAPO / CE / KL 各自的全局有效轨迹计数。
+                    traj_uids = []
+                    tapo_valid_chunks, ce_valid_chunks, kl_valid_chunks = [], [], []
+                    with torch.no_grad():
+                        for micro_batch in micro_batches:
+                            batch_dict = _to_device_batch(micro_batch)
+                            response_mask = _response_mask(batch_dict)
+                            entropy, log_prob = self._forward_micro_batch(
+                                micro_batch=batch_dict, temperature=temperature, calculate_entropy=True
+                            )
+                            tapo_response_mask = response_mask * (batch_dict["tapo_advantage"] != 0).unsqueeze(-1)
+                            terms = compute_tapo_token_terms(
+                                log_prob, batch_dict["ref_log_prob"], batch_dict["advantages"],
+                                tapo_response_mask, entropy, epsilon=epsilon,
+                                entropy_threshold=entropy_threshold,
+                            )
+                            _, tapo_valid = row_means(-terms["objective"], terms["selected"])
+                            ce_mask = response_mask * (batch_dict["tapo_success"] > 0.5).unsqueeze(-1)
+                            tapo_valid_chunks.append(tapo_valid)
+                            ce_valid_chunks.append(ce_mask.sum(-1) > 0)
+                            if self.config.use_kl_loss:
+                                kl_mask = response_mask * (batch_dict["tapo_advantage"] != 0).unsqueeze(-1)
+                                kl_valid_chunks.append(kl_mask.sum(-1) > 0)
+                            traj_uids.extend([str(uid) for uid in micro_batch.non_tensor_batch["traj_uid"]])
+
+                    tapo_valid = torch.cat(tapo_valid_chunks, dim=0)
+                    ce_valid = torch.cat(ce_valid_chunks, dim=0)
+                    tapo_counts = allgather_traj_valid_counts(traj_uids, tapo_valid)
+                    ce_counts = allgather_traj_valid_counts(traj_uids, ce_valid)
+                    kl_counts = {}
+                    if self.config.use_kl_loss:
+                        kl_valid = torch.cat(kl_valid_chunks, dim=0)
+                        kl_counts = allgather_traj_valid_counts(traj_uids, kl_valid)
+
+                    self.actor_optimizer.zero_grad()
+                    local_tapo = local_ce = local_kl = 0.0
+                    selected_tokens = response_tokens = clip_tokens = dual_tokens = 0.0
+                    positive_tokens = negative_tokens = 0.0
+                    ppo_kl_sum = 0.0
+                    selected_ratios = []
+                    device = None
+                    row_offset = 0
+
+                    for micro_batch in micro_batches:
+                        batch_dict = _to_device_batch(micro_batch)
+                        device = batch_dict["responses"].device
+                        response_mask = _response_mask(batch_dict)
+                        entropy, log_prob = self._forward_micro_batch(
+                            micro_batch=batch_dict, temperature=temperature, calculate_entropy=True
+                        )
+                        advantages = batch_dict["advantages"]
+                        micro_uids = traj_uids[row_offset:row_offset + log_prob.size(0)]
+                        tapo_response_mask = response_mask * (batch_dict["tapo_advantage"] != 0).unsqueeze(-1)
+                        terms = compute_tapo_token_terms(
+                            log_prob, batch_dict["ref_log_prob"], advantages,
+                            tapo_response_mask, entropy, epsilon=epsilon,
+                            entropy_threshold=entropy_threshold,
+                        )
+                        tapo_row_loss, tapo_row_valid = row_means(-terms["objective"], terms["selected"])
+                        tapo_weights = trajectory_loss_weights(
+                            micro_uids, tapo_row_valid, tapo_counts, log_prob.device, log_prob.dtype
+                        )
+                        tapo_loss = weighted_row_loss(tapo_row_loss, tapo_weights)
+
+                        ce_mask = response_mask * (batch_dict["tapo_success"] > 0.5).unsqueeze(-1)
+                        ce_row_loss, ce_row_valid = row_means(-log_prob, ce_mask)
+                        ce_weights = trajectory_loss_weights(
+                            micro_uids, ce_row_valid, ce_counts, log_prob.device, log_prob.dtype
+                        )
+                        ce_loss = weighted_row_loss(ce_row_loss, ce_weights)
+
+                        kl_loss = connected_zero(log_prob)
+                        if self.config.use_kl_loss:
+                            kld = kl_penalty(
+                                logprob=log_prob, ref_logprob=batch_dict["ref_log_prob"],
+                                kl_penalty=self.config.kl_loss_type,
+                            )
+                            kl_mask = response_mask * (batch_dict["tapo_advantage"] != 0).unsqueeze(-1)
+                            kl_row_loss, kl_row_valid = row_means(kld, kl_mask)
+                            kl_weights = trajectory_loss_weights(
+                                micro_uids, kl_row_valid, kl_counts, log_prob.device, log_prob.dtype
+                            )
+                            kl_loss = weighted_row_loss(kl_row_loss, kl_weights)
+
+                        policy_loss = tapo_coef * tapo_loss + ce_coef * ce_loss + kl_coef * kl_loss
+                        # FSDP 会对各卡梯度取平均；这里乘 world size，使全局轨迹均值保持不变。
+                        (policy_loss * dp_world_size()).backward()
+
+                        selected = terms["selected"]
+                        selected_tokens += selected.sum().detach().item()
+                        response_tokens += response_mask.sum().detach().item()
+                        clip_tokens += terms["clip_used"].sum().detach().item()
+                        dual_tokens += terms["dual_used"].sum().detach().item()
+                        positive_tokens += (selected & (advantages > 0)).sum().detach().item()
+                        negative_tokens += (selected & (advantages < 0)).sum().detach().item()
+                        ppo_kl_sum += ((batch_dict["ref_log_prob"] - log_prob) * selected).sum().detach().item()
+                        if selected.any():
+                            selected_ratios.append(terms["ratio"][selected].detach())
+                        local_tapo += tapo_loss.detach().item()
+                        local_ce += ce_loss.detach().item()
+                        local_kl += kl_loss.detach().item()
+                        row_offset += log_prob.size(0)
+
+                    selected_total = distributed_sum(selected_tokens, device).clamp_min(1)
+                    response_total = distributed_sum(response_tokens, device).clamp_min(1)
+                    clipfrac = (distributed_sum(clip_tokens, device) / selected_total).item()
+                    clipfrac_lower = (distributed_sum(dual_tokens, device) / selected_total).item()
+                    ppo_kl = (distributed_sum(ppo_kl_sum, device) / selected_total).item()
+                    tapo_loss_value = distributed_sum(local_tapo, device).item()
+                    ce_loss_value = distributed_sum(local_ce, device).item()
+                    kl_loss_value = distributed_sum(local_kl, device).item()
+                    pg_loss_value = tapo_coef * tapo_loss_value + ce_coef * ce_loss_value
+                    ratio_tensor = torch.cat(selected_ratios) if selected_ratios else log_prob.new_zeros((0,))
+                    tapo_metrics = {
+                        "actor/tapo_loss": tapo_loss_value,
+                        "actor/tapo_ce_loss": ce_loss_value,
+                        "actor/pg_loss": pg_loss_value,
+                        "actor/tapo_selected_fraction": (distributed_sum(selected_tokens, device) / response_total).item(),
+                        "actor/tapo_positive_tokens": distributed_sum(positive_tokens, device).item(),
+                        "actor/tapo_negative_tokens": distributed_sum(negative_tokens, device).item(),
+                        "actor/pg_clipfrac": clipfrac,
+                        "actor/pg_clipfrac_lower": clipfrac_lower,
+                        "actor/ppo_kl": ppo_kl,
+                        "actor/tapo_valid_trajectories": float(len(tapo_counts)),
+                        "actor/tapo_ce_valid_trajectories": float(len(ce_counts)),
+                    }
+                    tapo_metrics.update(ratio_quantile_metrics(ratio_tensor))
+                    if self.config.use_kl_loss:
+                        tapo_metrics["actor/kl_loss"] = kl_loss_value
+                        tapo_metrics["actor/kl_coef"] = self.config.kl_loss_coef
+                        tapo_metrics["actor/tapo_kl_valid_trajectories"] = float(len(kl_counts))
+                    append_to_dict(metrics, tapo_metrics)
+
+                    grad_norm = self._optimizer_step()
+                    _log_grad_norm(grad_norm)
+                    continue
+
+                # split batch into micro_batches
                 if has_multi_modal_inputs:
                     self.gradient_accumulation = self.config.ppo_mini_batch_size // self.config.ppo_micro_batch_size_per_gpu
                     num_micro_batches = mini_batch.batch.batch_size[0] // self.config.ppo_micro_batch_size_per_gpu
@@ -365,17 +559,9 @@ class DataParallelPPOActor(BasePPOActor):
 
                 for data in micro_batches:
                     # Support all hardwares
-                    if isinstance(data, DataProto):
-                        data = {**data.batch.to(get_torch_device().current_device()), **data.non_tensor_batch}
-                    else:
-                        data = data.to(get_torch_device().current_device())  # actor device is cpu when using offload
+                    data = _to_device_batch(data)
                     responses = data["responses"]
-                    response_length = responses.size(1)
-                    attention_mask = data["attention_mask"]
-                    if multi_turn:
-                        response_mask = data["loss_mask"][:, -response_length:]
-                    else:
-                        response_mask = attention_mask[:, -response_length:]
+                    response_mask = _response_mask(data)
 
                     old_log_prob = data["old_log_probs"]
                     advantages = data["advantages"]
@@ -388,50 +574,28 @@ class DataParallelPPOActor(BasePPOActor):
                     loss_agg_mode = self.config.loss_agg_mode
 
                     # all return: (bsz, response_length)
-                    calculate_entropy = False
-                    if entropy_coeff != 0 or tapo_mode:
-                        calculate_entropy = True
+                    calculate_entropy = entropy_coeff != 0
                     entropy, log_prob = self._forward_micro_batch(micro_batch=data, temperature=temperature, calculate_entropy=calculate_entropy)
-                    
+
                     loss_mode = self.config.policy_loss.get("loss_mode", "vanilla")
-                    if loss_mode == "tapo":
-                        policy_loss_fn = None
-                    elif loss_mode == "vanilla":
+                    if loss_mode == "vanilla":
                         policy_loss_fn = compute_policy_loss
                     elif loss_mode == "gspo":
                         policy_loss_fn = compute_policy_loss_gspo
                     else:
                         raise ValueError(f"Unsupported loss_mode: {loss_mode}")
 
-                    if tapo_mode:
-                        tapo_config = self.config.policy_loss
-                        pg_loss, tapo_metrics = compute_tapo_loss(
-                            log_prob, data["ref_log_prob"], advantages,
-                            response_mask * (data["tapo_advantage"] != 0).unsqueeze(-1), entropy,
-                            epsilon=tapo_config.get("tapo_epsilon", 0.2),
-                            entropy_threshold=tapo_config.get("tapo_entropy_threshold", 0.01),
-                        )
-                        append_to_dict(metrics, tapo_metrics)
-                        pg_loss = pg_loss * tapo_config.get("tapo_loss_coef", 0.8)
-                        # Optional RFT on successful outcomes, without entropy filtering.
-                        ce_mask = response_mask * (data["tapo_advantage"] > 0).unsqueeze(-1)
-                        ce_loss = -sample_mean(log_prob, ce_mask)
-                        pg_loss = pg_loss + tapo_config.get("tapo_ce_coef", 0.2) * ce_loss
-                        append_to_dict(metrics, {"actor/tapo_ce_loss": ce_loss.detach().item()})
-                        pg_clipfrac = ppo_kl = pg_clipfrac_lower = log_prob.detach().new_zeros(())  
-                        # pg_clipfrac统计有多少 token 实际触发了裁剪，这里直接填了0，相当于一个占位置
-                    else:
-                        pg_loss, pg_clipfrac, ppo_kl, pg_clipfrac_lower = policy_loss_fn(
-                            old_log_prob=old_log_prob,
-                            log_prob=log_prob,
-                            advantages=advantages,
-                            response_mask=response_mask,
-                            cliprange=clip_ratio,
-                            cliprange_low=clip_ratio_low,
-                            cliprange_high=clip_ratio_high,
-                            clip_ratio_c=clip_ratio_c,
-                            loss_agg_mode=loss_agg_mode,
-                        )
+                    pg_loss, pg_clipfrac, ppo_kl, pg_clipfrac_lower = policy_loss_fn(
+                        old_log_prob=old_log_prob,
+                        log_prob=log_prob,
+                        advantages=advantages,
+                        response_mask=response_mask,
+                        cliprange=clip_ratio,
+                        cliprange_low=clip_ratio_low,
+                        cliprange_high=clip_ratio_high,
+                        clip_ratio_c=clip_ratio_c,
+                        loss_agg_mode=loss_agg_mode,
+                    )
 
                     if entropy_coeff != 0:
                         entropy_loss = agg_loss(loss_mat=entropy, loss_mask=response_mask, loss_agg_mode=loss_agg_mode)
@@ -445,10 +609,7 @@ class DataParallelPPOActor(BasePPOActor):
                         ref_log_prob = data["ref_log_prob"]
                         # compute kl loss
                         kld = kl_penalty(logprob=log_prob, ref_logprob=ref_log_prob, kl_penalty=self.config.kl_loss_type)
-                        if tapo_mode:
-                            kl_loss = sample_mean(kld, response_mask * (data["tapo_advantage"] != 0).unsqueeze(-1))
-                        else:
-                            kl_loss = agg_loss(loss_mat=kld, loss_mask=response_mask, loss_agg_mode=loss_agg_mode)
+                        kl_loss = agg_loss(loss_mat=kld, loss_mask=response_mask, loss_agg_mode=loss_agg_mode)
 
                         policy_loss = policy_loss + kl_loss * self.config.kl_loss_coef
                         metrics["actor/kl_loss"] = kl_loss.detach().item()
@@ -458,10 +619,7 @@ class DataParallelPPOActor(BasePPOActor):
                         # relative to the dynamic bsz
                         loss = policy_loss * (len(data) / self.config.ppo_mini_batch_size)
                     else:
-                        if tapo_mode:
-                            loss = policy_loss * (responses.size(0) / mini_batch.batch_size[0])
-                        else:
-                            loss = policy_loss / self.gradient_accumulation
+                        loss = policy_loss / self.gradient_accumulation
                     loss.backward()
 
                     data = {
@@ -473,7 +631,6 @@ class DataParallelPPOActor(BasePPOActor):
                     append_to_dict(metrics, data)
 
                 grad_norm = self._optimizer_step()
-                data = {"actor/grad_norm": grad_norm.detach().item()}
-                append_to_dict(metrics, data)
+                _log_grad_norm(grad_norm)
         self.actor_optimizer.zero_grad()
         return metrics

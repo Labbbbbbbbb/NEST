@@ -34,3 +34,16 @@ Now it's your turn to take an action.
 You should first reason step-by-step about the current situation. This reasoning process MUST be enclosed within <think> </think> tags. 
 Once you've finished your reasoning, you should choose an admissible action for current step and present it within <action> </action> tags.
 """
+
+# Full-conversation TAPO keeps previous observations and assistant outputs in the
+# chat history, so each user turn only needs the current step state.
+ALFWORLD_TEMPLATE_TAPO_CONV = """
+Current Step: {current_step}
+Your task is to: {task_description}
+Observation: {current_observation}
+Your admissible actions of the current situation are: [{admissible_actions}].
+
+Now it's your turn to take an action.
+You should first reason step-by-step about the current situation. This reasoning process MUST be enclosed within <think> </think> tags.
+Once you've finished your reasoning, you should choose an admissible action for current step and present it within <action> </action> tags.
+"""

@@ -2,7 +2,13 @@ import unittest
 
 import torch
 
-from tapo.core_tapo import compute_tapo_loss, trajectory_advantages
+from tapo.core_tapo import (
+    compute_tapo_loss,
+    local_traj_valid_counts,
+    trajectory_advantages,
+    trajectory_loss_weights,
+    weighted_row_loss,
+)
 
 
 class TAPOTests(unittest.TestCase):
@@ -31,6 +37,19 @@ class TAPOTests(unittest.TestCase):
         self.assertEqual(logp.grad[0, 0].item(), 0)
         self.assertGreater(logp.grad[0, 1].item(), 0)
 
+    def test_standard_clip_does_not_dual_clip_negative_ratio(self):
+        # Official TAPO uses min(surr1, surr2) only. A large negative-advantage
+        # ratio keeps growing instead of being held at clip_ratio_c * A.
+        logp = torch.tensor([[1.5]], requires_grad=True)
+        loss, stats = compute_tapo_loss(
+            logp, torch.zeros_like(logp), torch.tensor([[-1.]]),
+            torch.ones_like(logp), torch.ones_like(logp),
+        )
+        self.assertGreater(loss.item(), 3.0)
+        self.assertEqual(stats["actor/pg_clipfrac_lower"], 0.0)
+        loss.backward()
+        self.assertGreater(logp.grad.abs().sum().item(), 0)
+
     def test_entropy_padding_and_empty_backward(self):
         logp = torch.zeros((2, 3), requires_grad=True)
         mask = torch.tensor([[1, 1, 0], [0, 0, 0]])
@@ -56,6 +75,16 @@ class TAPOTests(unittest.TestCase):
         loss, _ = compute_tapo_loss(logp, logp.detach(), advantage, mask,
                                    torch.ones_like(logp))
         self.assertAlmostEqual(loss.item(), 0)
+
+    def test_trajectory_aggregation_downweights_long_trajectories(self):
+        traj_uids = ['long', 'long', 'long', 'short']
+        valid = torch.tensor([True, True, True, True])
+        counts = local_traj_valid_counts(traj_uids, valid)
+        weights = trajectory_loss_weights(traj_uids, valid, counts, valid.device, torch.float32)
+        row_loss = torch.tensor([0., 0., 0., 3.])
+        # 行平均是 0.75；轨迹等权后长轨迹和短轨迹各占一半，损失为 1.5。
+        self.assertAlmostEqual(weighted_row_loss(row_loss, weights).item(), 1.5)
+        torch.testing.assert_close(weights, torch.tensor([1 / 6, 1 / 6, 1 / 6, 1 / 2]))
 
 
 if __name__ == '__main__':

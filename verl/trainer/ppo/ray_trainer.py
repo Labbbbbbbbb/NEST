@@ -61,6 +61,7 @@ from verl.utils.torch_functional import masked_mean
 from verl.utils.tracking import ValidationGenerationsLogger
 from verl.workers.rollout.async_server import AsyncLLMServerManager
 from tapo.core_tapo import trajectory_advantages
+from tapo.conversation import drop_all_fail_groups, pack_tapo_conversations, tapo_conversation_enabled
 
 from agent_system.multi_turn_rollout import TrajectoryCollector, adjust_batch
 
@@ -434,7 +435,7 @@ def compute_advantage(data: DataProto, adv_estimator, gamma=1.0, lam=1.0, num_re
         data.batch["returns"] = returns
     elif adv_estimator == AdvantageEstimator.TAPO:
         mask = data.batch["response_mask"]
-        if multi_turn:
+        if multi_turn or "loss_mask" in data.batch:
             mask = data.batch["loss_mask"][:, -mask.size(-1):]
         advantages = data.batch["tapo_advantage"].to(mask.device).unsqueeze(-1) * mask
         data.batch["advantages"] = advantages
@@ -1341,15 +1342,31 @@ class RayPPOTrainer:
                     batch = gen_batch_output
 
                     if self.config.algorithm.adv_estimator == AdvantageEstimator.TAPO:
+                        if tapo_conversation_enabled(self.config):
+                            max_length = int(self.config.data.get("tapo_max_length", 4096))
+                            packed, pack_metrics = pack_tapo_conversations(batch, self.tokenizer, max_length)
+                            metrics.update(pack_metrics)
+                            if packed is None:
+                                print("[TAPO] No packed conversations remained; skipping optimizer update.")
+                                continue
+                            batch = packed
                         # Calculate once on complete, unpadded trajectories.
                         scores = batch.non_tensor_batch["tapo_success"]
+                        batch.batch["tapo_success"] = torch.as_tensor(
+                            np.asarray(scores, dtype=np.float32),
+                            device=batch.batch["responses"].device,
+                        )
                         batch.batch["tapo_advantage"] = trajectory_advantages(
                             batch.non_tensor_batch["uid"], batch.non_tensor_batch["traj_uid"], scores
                         ).to(batch.batch["responses"].device)
+                        if tapo_conversation_enabled(self.config):
+                            batch, dropped_fail = drop_all_fail_groups(batch)
+                            metrics["tapo/dropped_all_fail"] = float(dropped_fail)
+                            if batch is None:
+                                print("[TAPO] All groups failed; skipping optimizer update.")
+                                continue
                         metrics["tapo/nonzero_advantage_fraction"] = (batch.batch["tapo_advantage"] != 0).float().mean().item()
-                        if not (batch.batch["tapo_advantage"] != 0).any().item():
-                            print("[TAPO] No mixed success/failure groups; skipping optimizer update.")
-                            continue
+                        metrics["tapo/success_fraction"] = batch.batch["tapo_success"].float().mean().item()
                     if self.config.algorithm.adv_estimator == AdvantageEstimator.GiGPO:
                         from gigpo import core_gigpo
                         # 【阶段 2：整理经历】先按轨迹顺序计算 G_t = r_t + gamma * G_{t+1}。
@@ -1364,6 +1381,9 @@ class RayPPOTrainer:
                     batch = adjust_batch(self.config, batch)
 
                     batch.batch["response_mask"] = compute_response_mask(batch)
+                    if self.config.algorithm.adv_estimator == AdvantageEstimator.TAPO and "loss_mask" in batch.batch:
+                        response_length = batch.batch["responses"].size(1)
+                        batch.batch["response_mask"] = batch.batch["loss_mask"][:, -response_length:]
                     # balance the number of valid tokens on each dp rank.
                     # Note that this breaks the order of data inside the batch.
                     # Please take care when you implement group based adv computation such as GRPO and rloo
@@ -1523,7 +1543,14 @@ class RayPPOTrainer:
                         # 条件满足后才请求远程 actor 执行优化器步骤。
                         # update actor
                         with _timer("update_actor", timing_raw):
-                            batch.meta_info["multi_turn"] = self.config.actor_rollout_ref.rollout.multi_turn.enable
+                            batch.meta_info["multi_turn"] = (
+                                self.config.actor_rollout_ref.rollout.multi_turn.enable
+                                or (
+                                    self.config.algorithm.adv_estimator == AdvantageEstimator.TAPO
+                                    and "loss_mask" in batch.batch
+                                )
+                            )
+                            batch.meta_info["global_step"] = self.global_steps
                             actor_output = self.actor_rollout_wg.update_actor(batch)
                         actor_output_metrics = reduce_metrics(actor_output.meta_info["metrics"])
                         metrics.update(actor_output_metrics)

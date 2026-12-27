@@ -8,11 +8,23 @@ from pathlib import Path
 from types import SimpleNamespace
 import unittest
 
+import numpy as np
 import torch
 from omegaconf import OmegaConf
 
 from verl import DataProto
-from tapo.core_tapo import compute_tapo_loss, sample_mean
+from tapo.core_tapo import (
+    allgather_traj_valid_counts,
+    append_micro_batch_rows,
+    compute_tapo_token_terms,
+    connected_zero,
+    distributed_sum,
+    dp_world_size,
+    ratio_quantile_metrics,
+    row_means,
+    trajectory_loss_weights,
+    weighted_row_loss,
+)
 
 
 def load_function(path, name, namespace):
@@ -39,16 +51,20 @@ class TrainingPathTest(unittest.TestCase):
 
         compute_advantage = load_function('verl/trainer/ppo/ray_trainer.py', 'compute_advantage',
                                           dict(DataProto=DataProto, AdvantageEstimator=Estimator))
-        data = DataProto.from_dict(tensors={
-            'responses': torch.ones(4, 2, dtype=torch.long),
-            'input_ids': torch.ones(4, 3, dtype=torch.long),
-            'attention_mask': torch.ones(4, 3),
-            'position_ids': torch.arange(3).expand(4, -1),
-            'old_log_probs': torch.zeros(4, 2),
-            'ref_log_prob': torch.full((4, 2), -.693147),
-            'response_mask': torch.ones(4, 2),
-            'tapo_advantage': torch.tensor([1., -1., 1., -1.]),
-        })
+        data = DataProto.from_dict(
+            tensors={
+                'responses': torch.ones(4, 2, dtype=torch.long),
+                'input_ids': torch.ones(4, 3, dtype=torch.long),
+                'attention_mask': torch.ones(4, 3),
+                'position_ids': torch.arange(3).expand(4, -1),
+                'old_log_probs': torch.zeros(4, 2),
+                'ref_log_prob': torch.full((4, 2), -.693147),
+                'response_mask': torch.ones(4, 2),
+                'tapo_advantage': torch.tensor([1., -1., 1., -1.]),
+                'tapo_success': torch.tensor([1., 0., 1., 0.]),
+            },
+            non_tensors={'traj_uid': np.array(['success', 'fail', 'success', 'fail'], dtype=object)},
+        )
         data.meta_info['temperature'] = 1.0
         data = compute_advantage(data, 'tapo')
         torch.testing.assert_close(data.batch['advantages'][:, 0], data.batch['tapo_advantage'])
@@ -57,15 +73,24 @@ class TrainingPathTest(unittest.TestCase):
             for key, value in values.items():
                 metrics.setdefault(key, []).append(value)
 
+        def kl_penalty(logprob, ref_logprob, kl_penalty):
+            return logprob - ref_logprob
+
         update = load_function('verl/workers/actor/dp_actor.py', 'update_policy', dict(
-            DataProto=DataProto, torch=torch, compute_tapo_loss=compute_tapo_loss,
-            sample_mean=sample_mean, append_to_dict=append_to_dict,
+            DataProto=DataProto, torch=torch, append_to_dict=append_to_dict,
             get_torch_device=lambda: SimpleNamespace(current_device=lambda: 'cpu'),
+            allgather_traj_valid_counts=allgather_traj_valid_counts,
+            compute_tapo_token_terms=compute_tapo_token_terms,
+            connected_zero=connected_zero, distributed_sum=distributed_sum,
+            dp_world_size=dp_world_size, ratio_quantile_metrics=ratio_quantile_metrics,
+            row_means=row_means, trajectory_loss_weights=trajectory_loss_weights,
+            weighted_row_loss=weighted_row_loss, kl_penalty=kl_penalty,
         ))
         config = OmegaConf.create(dict(
-            policy_loss=dict(loss_mode='tapo'), use_kl_loss=False, entropy_coeff=0,
+            policy_loss=dict(loss_mode='tapo'), use_kl_loss=False, kl_loss_coef=0.01,
+            kl_loss_type='low_var_kl', entropy_coeff=0,
             ppo_mini_batch_size=4, ppo_micro_batch_size_per_gpu=2,
-            ppo_epochs=1, use_dynamic_bsz=False, clip_ratio=.2,
+            ppo_epochs=1, use_dynamic_bsz=False, clip_ratio=.2, clip_ratio_c=3.0,
             clip_ratio_low=None, clip_ratio_high=None, loss_agg_mode='token-mean',
         ))
         model = torch.nn.Linear(1, 1, bias=False)
@@ -88,6 +113,36 @@ class TrainingPathTest(unittest.TestCase):
         self.assertTrue(torch.isfinite(model.weight).all())
         self.assertGreater(model.weight.item(), 0)  # successful-only CE supplies a nonzero update
         self.assertIn('actor/tapo_selected_fraction', metrics)
+        self.assertIn('actor/pg_clipfrac', metrics)
+        self.assertIn('actor/pg_clipfrac_lower', metrics)
+        self.assertIn('actor/tapo_ratio_p50', metrics)
+        self.assertIn('actor/tapo_ratio_p99', metrics)
+        self.assertIn('actor/grad_norm_pre_clip', metrics)
+        self.assertNotIn('actor/kl_loss', metrics)
+        self.assertEqual(metrics['actor/tapo_valid_trajectories'][0], 2.0)
+
+        # Packed conversation batches can still leave a remainder mini-batch.
+        remainder = DataProto.from_dict(
+            tensors={
+                'responses': torch.ones(6, 2, dtype=torch.long),
+                'input_ids': torch.ones(6, 3, dtype=torch.long),
+                'attention_mask': torch.ones(6, 3),
+                'position_ids': torch.arange(3).expand(6, -1),
+                'old_log_probs': torch.zeros(6, 2),
+                'ref_log_prob': torch.full((6, 2), -.693147),
+                'response_mask': torch.ones(6, 2),
+                'tapo_advantage': torch.tensor([1., -1., 1., -1., 1., -1.]),
+                'tapo_success': torch.tensor([1., 0., 1., 0., 1., 0.]),
+            },
+            non_tensors={'traj_uid': np.array(['s0', 'f0', 's0', 'f0', 's1', 'f1'], dtype=object)},
+        )
+        remainder.meta_info['temperature'] = 1.0
+        remainder = compute_advantage(remainder, 'tapo')
+        torch.nn.init.zeros_(model.weight)
+        optimizer.state.clear()
+        remainder_metrics = update(actor, remainder)
+        self.assertEqual(len(remainder_metrics['actor/tapo_valid_trajectories']), 2)
+        self.assertEqual(remainder_metrics['actor/tapo_valid_trajectories'], [2.0, 2.0])
 
 
 if __name__ == '__main__':
